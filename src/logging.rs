@@ -1,7 +1,7 @@
 use crate::errors::{Context, SdError};
 use nix::errno::Errno;
 use nix::fcntl::*;
-use nix::sys::memfd::MemFdCreateFlag;
+use nix::sys::memfd::MFdFlags;
 use nix::sys::socket::{sendmsg, ControlMessage, MsgFlags, UnixAddr};
 use nix::sys::stat::{fstat, FileStat};
 use once_cell::sync::OnceCell;
@@ -266,7 +266,7 @@ pub fn journal_print(priority: Priority, msg: &str) -> Result<(), SdError> {
 // nix::sys::memfd::memfd_create chooses at compile time between calling libc
 // and performing a syscall, since platforms such as Android and uclibc don't
 // have memfd_create() in libc. Here we always use the syscall.
-fn memfd_create(name: &CStr, flags: MemFdCreateFlag) -> Result<File, Errno> {
+fn memfd_create(name: &CStr, flags: MFdFlags) -> Result<File, Errno> {
     unsafe {
         let res = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), flags.bits());
         Errno::result(res).map(|r| {
@@ -284,16 +284,15 @@ fn memfd_create(name: &CStr, flags: MemFdCreateFlag) -> Result<File, Errno> {
 fn send_memfd_payload(sock: &UnixDatagram, data: &[u8]) -> Result<usize, SdError> {
     let memfd = {
         let fdname = &CString::new("libsystemd-rs-logging").context("unable to create cstring")?;
-        let mut file = memfd_create(fdname, MemFdCreateFlag::MFD_ALLOW_SEALING)
-            .context("unable to create memfd")?;
+        let mut file =
+            memfd_create(fdname, MFdFlags::MFD_ALLOW_SEALING).context("unable to create memfd")?;
 
         file.write_all(data).context("failed to write to memfd")?;
         file
     };
 
     // Seal the memfd, so that journald knows it can safely mmap/read it.
-    fcntl(memfd.as_raw_fd(), FcntlArg::F_ADD_SEALS(SealFlag::all()))
-        .context("unable to seal memfd")?;
+    fcntl(&memfd, FcntlArg::F_ADD_SEALS(SealFlag::all())).context("unable to seal memfd")?;
 
     let fds = &[memfd.as_raw_fd()];
     let ancillary = [ControlMessage::ScmRights(fds)];
@@ -370,9 +369,7 @@ impl JournalStream {
     ///
     /// Return a journal stream struct containing the device and inode number of the given file descriptor.
     pub fn from_fd<F: AsFd>(fd: F) -> std::io::Result<Self> {
-        fstat(fd.as_fd().as_raw_fd())
-            .map_err(Into::into)
-            .map(Into::into)
+        fstat(fd.as_fd()).map_err(Into::into).map(Into::into)
     }
 }
 
@@ -602,7 +599,7 @@ mod tests {
         assert_ne!(journal_stream.device, 0);
         assert_ne!(journal_stream.inode, 0);
         // Easy way to check if a file descriptor is still open, see https://stackoverflow.com/a/12340730/355252
-        let result = fcntl(file.as_raw_fd(), FcntlArg::F_GETFD);
+        let result = fcntl(&file, FcntlArg::F_GETFD);
         assert!(
             result.is_ok(),
             "File descriptor not valid anymore after JournalStream::from_fd: {:?}",

@@ -2,10 +2,9 @@ use crate::errors::{Context, SdError};
 use nix::fcntl::{fcntl, FdFlag, F_SETFD};
 use nix::sys::socket::getsockname;
 use nix::sys::socket::{AddressFamily, SockaddrLike, SockaddrStorage};
-use nix::sys::stat::fstat;
 use std::convert::TryFrom;
 use std::env;
-use std::os::unix::io::{IntoRawFd, RawFd};
+use std::os::unix::io::{BorrowedFd, IntoRawFd, RawFd};
 use std::process;
 
 /// Minimum FD number used by systemd for passing sockets.
@@ -180,9 +179,11 @@ fn socks_from_fds(fd_count: usize) -> Result<Vec<FileDescriptor>, SdError> {
         let fd_num = SD_LISTEN_FDS_START
             .checked_add(fd_offset as i32)
             .with_context(|| format!("overlarge file descriptor index: {fd_count}"))?;
+        // SAFETY: systemd passes us open fds from SD_LISTEN_FDS_START on.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd_num) };
         // Set CLOEXEC on the file descriptors we receive so that they aren't
         // passed to programs exec'd from here, just like sd_listen_fds does.
-        if let Err(errno) = fcntl(fd_num, F_SETFD(FdFlag::FD_CLOEXEC)) {
+        if let Err(errno) = fcntl(fd, F_SETFD(FdFlag::FD_CLOEXEC)) {
             return Err(format!("couldn't set FD_CLOEXEC on {fd_num}: {errno}").into());
         }
         let fd = FileDescriptor::try_from(fd_num).unwrap_or_else(|(msg, val)| {
@@ -195,17 +196,25 @@ fn socks_from_fds(fd_count: usize) -> Result<Vec<FileDescriptor>, SdError> {
     Ok(descriptors)
 }
 
+/// Return the file type of `fd` or `None` if it cannot be checked.
+fn file_type(fd: RawFd) -> Option<libc::mode_t> {
+    // `nix` wants a `BorrowedFd` which has to be open, we cannot know that for a raw fd.
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat` only writes to `stat` and returns -1 for a bad fd.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstat` succeeded so `stat` is initialized.
+    Some(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT)
+}
+
 impl IsType for RawFd {
     fn is_fifo(&self) -> bool {
-        fstat(*self)
-            .map(|stat| (stat.st_mode & 0o0_170_000) == 0o010_000)
-            .unwrap_or(false)
+        file_type(*self) == Some(libc::S_IFIFO)
     }
 
     fn is_special(&self) -> bool {
-        fstat(*self)
-            .map(|stat| (stat.st_mode & 0o0_170_000) == 0o100_000)
-            .unwrap_or(false)
+        file_type(*self) == Some(libc::S_IFREG)
     }
 
     fn is_inet(&self) -> bool {
